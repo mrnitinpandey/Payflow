@@ -1,0 +1,456 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  CUSTOMER
+  MERCHANT
+  ADMIN
+}
+
+enum AccountStatus {
+  ACTIVE
+  SUSPENDED
+  PENDING_VERIFICATION
+}
+
+enum PaymentStatus {
+  CREATED
+  PENDING
+  AUTHORIZED
+  CAPTURED
+  SETTLED
+  FAILED
+  CANCELLED
+  EXPIRED
+  REFUND_PENDING
+  PARTIALLY_REFUNDED
+  REFUNDED
+}
+
+enum TransactionType {
+  DEPOSIT
+  WITHDRAWAL
+  TRANSFER
+  MERCHANT_PAYMENT
+  REFUND
+  REVERSAL
+}
+
+enum LedgerEntryType {
+  DEBIT
+  CREDIT
+}
+
+enum RiskLevel {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum FraudDecision {
+  ALLOW
+  FLAG
+  BLOCK
+  APPROVED_BY_ADMIN
+  REJECTED_BY_ADMIN
+}
+
+enum WebhookDeliveryStatus {
+  PENDING
+  DELIVERED
+  FAILED
+  DEAD_LETTER
+}
+
+enum OutboxStatus {
+  PENDING
+  PROCESSED
+  FAILED
+}
+
+model User {
+  id              String        @id @default(uuid())
+  email           String        @unique
+  passwordHash    String
+  fullName        String
+  phone           String?
+  role            UserRole      @default(CUSTOMER)
+  status          AccountStatus @default(ACTIVE)
+  emailVerified   Boolean       @default(false)
+  failedLoginAttempts Int       @default(0)
+  lockedUntil     DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  sessions        Session[]
+  wallet          Wallet?
+  merchant        Merchant?
+  notifications   Notification[]
+  auditLogs       AuditLog[]    @relation("ActorAuditLogs")
+  sentRequests    PaymentRequest[] @relation("Requester")
+  receivedRequests PaymentRequest[] @relation("Payer")
+
+  @@index([email])
+  @@index([role])
+  @@index([status])
+}
+
+model Session {
+  id               String   @id @default(uuid())
+  userId           String
+  refreshTokenHash String
+  userAgent        String?
+  ipAddress        String?
+  expiresAt        DateTime
+  revokedAt        DateTime?
+  createdAt        DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Wallet {
+  id        String   @id @default(uuid())
+  userId    String   @unique
+  currency  String   @default("INR")
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  balance       WalletBalance?
+  ledgerAccount LedgerAccount?
+  outgoingTxns  Transaction[]  @relation("SenderWallet")
+  incomingTxns  Transaction[]  @relation("ReceiverWallet")
+
+  @@index([userId])
+}
+
+model WalletBalance {
+  id               String   @id @default(uuid())
+  walletId         String   @unique
+  availableMinor   BigInt   @default(0)
+  pendingMinor     BigInt   @default(0)
+  version          Int      @default(0)
+  updatedAt        DateTime @updatedAt
+
+  wallet Wallet @relation(fields: [walletId], references: [id], onDelete: Cascade)
+}
+
+model Merchant {
+  id                 String        @id @default(uuid())
+  userId             String        @unique
+  merchantCode       String        @unique
+  businessName       String
+  businessEmail      String
+  description        String?
+  verificationStatus AccountStatus @default(PENDING_VERIFICATION)
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  user             User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  payments         Payment[]
+  paymentLinks     PaymentLink[]
+  webhookEndpoints WebhookEndpoint[]
+  apiKeys          ApiKey[]
+
+  @@index([merchantCode])
+  @@index([verificationStatus])
+}
+
+model Payment {
+  id               String        @id @default(uuid())
+  reference        String        @unique
+  merchantId       String
+  customerUserId   String?
+  amountMinor      BigInt
+  refundedMinor    BigInt        @default(0)
+  currency         String        @default("INR")
+  status           PaymentStatus @default(CREATED)
+  description      String?
+  metadata         Json?
+  authorizedAt     DateTime?
+  capturedAt       DateTime?
+  settledAt        DateTime?
+  expiresAt        DateTime?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  merchant         Merchant          @relation(fields: [merchantId], references: [id])
+  transactions     Transaction[]
+  refunds          Refund[]
+  fraudAssessments FraudAssessment[]
+
+  @@index([merchantId])
+  @@index([status])
+  @@index([reference])
+  @@index([createdAt])
+}
+
+model PaymentLink {
+  id          String   @id @default(uuid())
+  merchantId  String
+  slug        String   @unique
+  title       String
+  description String?
+  amountMinor BigInt
+  currency    String   @default("INR")
+  isActive    Boolean  @default(true)
+  expiresAt   DateTime?
+  createdAt   DateTime @default(now())
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  @@index([merchantId])
+  @@index([slug])
+}
+
+model Transaction {
+  id               String          @id @default(uuid())
+  reference        String          @unique
+  type             TransactionType
+  status           PaymentStatus   @default(PENDING)
+  amountMinor      BigInt
+  currency         String          @default("INR")
+  description      String?
+  senderWalletId   String?
+  receiverWalletId String?
+  paymentId        String?
+  idempotencyKey   String?
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+
+  senderWallet     Wallet?           @relation("SenderWallet", fields: [senderWalletId], references: [id])
+  receiverWallet   Wallet?           @relation("ReceiverWallet", fields: [receiverWalletId], references: [id])
+  payment          Payment?          @relation(fields: [paymentId], references: [id])
+  ledgerEntries    LedgerEntry[]
+  fraudAssessments FraudAssessment[]
+
+  @@index([senderWalletId])
+  @@index([receiverWalletId])
+  @@index([paymentId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model LedgerAccount {
+  id        String   @id @default(uuid())
+  walletId  String?  @unique
+  code      String   @unique
+  name      String
+  currency  String   @default("INR")
+  isSystem  Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  wallet  Wallet?       @relation(fields: [walletId], references: [id])
+  entries LedgerEntry[]
+
+  @@index([code])
+}
+
+model LedgerEntry {
+  id              String          @id @default(uuid())
+  transactionId   String
+  ledgerAccountId String
+  entryType       LedgerEntryType
+  amountMinor     BigInt
+  currency        String          @default("INR")
+  reference       String
+  description     String?
+  createdAt       DateTime        @default(now())
+
+  transaction   Transaction   @relation(fields: [transactionId], references: [id])
+  ledgerAccount LedgerAccount @relation(fields: [ledgerAccountId], references: [id])
+
+  @@index([transactionId])
+  @@index([ledgerAccountId])
+  @@index([createdAt])
+}
+
+model Refund {
+  id          String        @id @default(uuid())
+  reference   String        @unique
+  paymentId   String
+  amountMinor BigInt
+  reason      String?
+  status      PaymentStatus @default(REFUND_PENDING)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  payment Payment @relation(fields: [paymentId], references: [id])
+
+  @@index([paymentId])
+  @@index([status])
+}
+
+model PaymentRequest {
+  id          String   @id @default(uuid())
+  reference   String   @unique
+  requesterId String
+  payerId     String?
+  payerEmail  String?
+  amountMinor BigInt
+  currency    String   @default("INR")
+  description String?
+  status      String   @default("PENDING") // PENDING, ACCEPTED, REJECTED, EXPIRED
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  requester User  @relation("Requester", fields: [requesterId], references: [id])
+  payer     User? @relation("Payer", fields: [payerId], references: [id])
+
+  @@index([requesterId])
+  @@index([payerId])
+  @@index([status])
+}
+
+model IdempotencyRecord {
+  id             String   @id @default(uuid())
+  key            String   @unique
+  requestHash    String
+  responseStatus Int
+  responseBody   Json
+  createdAt      DateTime @default(now())
+  expiresAt      DateTime
+
+  @@index([key])
+  @@index([expiresAt])
+}
+
+model FraudRule {
+  id          String   @id @default(uuid())
+  code        String   @unique
+  name        String
+  description String
+  weight      Int
+  isActive    Boolean  @default(true)
+  threshold   Json?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model FraudAssessment {
+  id             String        @id @default(uuid())
+  transactionId  String?
+  paymentId      String?
+  riskScore      Int
+  riskLevel      RiskLevel
+  decision       FraudDecision
+  triggeredRules Json
+  notes          String?
+  reviewedBy     String?
+  reviewedAt     DateTime?
+  createdAt      DateTime      @default(now())
+
+  transaction Transaction? @relation(fields: [transactionId], references: [id])
+  payment     Payment?     @relation(fields: [paymentId], references: [id])
+
+  @@index([riskLevel])
+  @@index([decision])
+  @@index([createdAt])
+}
+
+model WebhookEndpoint {
+  id         String   @id @default(uuid())
+  merchantId String
+  url        String
+  secretHash String
+  events     String[]
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  merchant   Merchant          @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  deliveries WebhookDelivery[]
+
+  @@index([merchantId])
+}
+
+model WebhookDelivery {
+  id                String                @id @default(uuid())
+  webhookEndpointId String
+  eventType         String
+  payload           Json
+  status            WebhookDeliveryStatus @default(PENDING)
+  attempts          Int                   @default(0)
+  lastResponseCode  Int?
+  lastError         String?
+  nextRetryAt       DateTime?
+  deliveredAt       DateTime?
+  createdAt         DateTime              @default(now())
+
+  webhookEndpoint WebhookEndpoint @relation(fields: [webhookEndpointId], references: [id], onDelete: Cascade)
+
+  @@index([webhookEndpointId])
+  @@index([status])
+}
+
+model ApiKey {
+  id         String   @id @default(uuid())
+  merchantId String
+  name       String
+  keyPrefix  String
+  keyHash    String   @unique
+  isActive   Boolean  @default(true)
+  lastUsedAt DateTime?
+  createdAt  DateTime @default(now())
+  revokedAt  DateTime?
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  @@index([merchantId])
+  @@index([keyHash])
+}
+
+model Notification {
+  id        String   @id @default(uuid())
+  userId    String
+  title     String
+  message   String
+  type      String   @default("INFO")
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead])
+}
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  actorId    String?
+  action     String
+  resource   String
+  resourceId String?
+  details    Json?
+  ipAddress  String?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation("ActorAuditLogs", fields: [actorId], references: [id])
+
+  @@index([actorId])
+  @@index([resource])
+  @@index([createdAt])
+}
+
+model OutboxEvent {
+  id          String       @id @default(uuid())
+  aggregateId String
+  eventType   String
+  payload     Json
+  status      OutboxStatus @default(PENDING)
+  attempts    Int          @default(0)
+  createdAt   DateTime     @default(now())
+  processedAt DateTime?
+
+  @@index([status, createdAt])
+}
